@@ -29,7 +29,7 @@ Why not `pg_upgrade`:
 their owners, grants, extensions and per-role and per-database settings
 (`ALTER ROLE ... SET`, `ALTER DATABASE ... SET`). It does **not** carry over
 server settings: `postgresql.conf`, `postgresql.auto.conf` (`ALTER SYSTEM`) and
-`pg_hba.conf`. Step 1.4 covers those.
+`pg_hba.conf`. Step 5.4 covers those.
 
 ## Variables
 
@@ -97,27 +97,12 @@ du -sh "$OLD_APPDATA"
 df -h "$(dirname "$NEW_APPDATA")"
 ```
 
-### 1.4 Write down the server settings
+### 1.4 Note the container settings
 
-These are not in the dump. Save the output; you'll apply it in step 5.4.
-
-```sh
-# Settings from ALTER SYSTEM
-docker exec "$OLD" sh -c 'cat "$PGDATA/postgresql.auto.conf"'
-
-# Every setting that isn't a default, and where it comes from
-docker exec "$OLD" psql -X -U "$SU" -d postgres -c "
-  SELECT name, setting, source FROM pg_settings
-  WHERE source NOT IN ('default', 'override', 'client', 'session', 'environment variable')
-  ORDER BY name"
-
-# Non-comment lines of pg_hba.conf. The image's default is the 'local all all trust'
-# lines and a final 'host all all all scram-sha-256'. Anything else is yours.
-docker exec "$OLD" sh -c 'grep -v -E "^[[:space:]]*(#|$)" "$PGDATA/pg_hba.conf"'
-```
-
-Also note the container's own settings: environment variables, extra
-parameters (such as `--memory`) and any `command` override.
+Server settings are not in the dump. Step 5.4 finds them by comparing the old
+and new server, once the new one exists. For now, note the container's own
+settings: environment variables, extra parameters (such as `--memory`) and any
+`command` override. Step 2 copies them.
 
 ### 1.5 Check vector indexes that use an external build
 
@@ -320,9 +305,42 @@ Run 4.3. With the apps stopped, every database must have the same tables and
 
 ### 5.4 Apply the server settings
 
-Re-apply what you wrote down in step 1.4: `ALTER SYSTEM SET ...` for each
-setting from `postgresql.auto.conf`, and your own lines in
-`$NEW_APPDATA/19/docker/pg_hba.conf`. Then restart: `docker restart "$NEW"`.
+Server settings live in files in the data folder, so the dump doesn't carry
+them. Compare the two servers. A fresh 18 and 19 cluster report the same
+settings, so every line printed here is a change you made on the old server:
+
+```sh
+q="SELECT name || ' = ' || setting || ' (' || source || ')' FROM pg_settings
+   WHERE source NOT IN ('default', 'override', 'client', 'session') ORDER BY 1"
+diff <(docker exec "$OLD" psql -X -U "$SU" -d postgres -Atc "$q") \
+     <(docker exec "$NEW" psql -X -U "$SU" -d postgres -Atc "$q")
+
+hba='grep -v -E "^[[:space:]]*(#|$)" "$PGDATA/pg_hba.conf"'
+diff <(docker exec "$OLD" sh -c "$hba") <(docker exec "$NEW" sh -c "$hba")
+```
+
+If both print nothing, there's nothing to carry over. Otherwise:
+
+- **A setting** (a `<` line from the first `diff`): set it on the new server
+  with `ALTER SYSTEM`, which writes `postgresql.auto.conf` for you. Don't edit
+  that file by hand.
+
+  ```sh
+  docker exec "$NEW" psql -X -U "$SU" -d postgres -c "ALTER SYSTEM SET work_mem = '16MB'"
+  ```
+
+  `pg_settings` shows some values in units (for example `shared_buffers` in
+  8 kB pages), so write the value with its unit. A setting that shows
+  `(command line)` comes from the container's `command`, not from a file: copy
+  that into the new container's template instead. Editing
+  `$NEW_APPDATA/19/docker/postgresql.conf` works too, but don't copy the old
+  file over it whole: it was written for Postgres 18.
+- **`pg_hba.conf`** (a `<` line from the second `diff`): add your line to
+  `$NEW_APPDATA/19/docker/pg_hba.conf`, above the final
+  `host all all all scram-sha-256` line.
+
+Then restart and check that both `diff` commands print nothing:
+`docker restart "$NEW"`.
 
 ### 5.5 Give the new container the old one's address
 
