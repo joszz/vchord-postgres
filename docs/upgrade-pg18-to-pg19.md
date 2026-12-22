@@ -49,6 +49,13 @@ dbs() { docker exec "$OLD" psql -X -U "$SU" -d postgres -Atc \
   "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1"; }
 ```
 
+The values above are examples: set your own. `SU` in particular is only
+`postgres` if the old container doesn't set `POSTGRES_USER`. Check them:
+
+```sh
+dbs    # must list your databases; "role ... does not exist" means SU is wrong
+```
+
 `docker exec ... psql` connects over the Unix socket inside the container, and
 the official image trusts local socket connections. Those commands need no
 password.
@@ -171,8 +178,12 @@ done | sort -u > /tmp/pg-needed
 docker exec "$NEW" psql -X -U "$SU" -d postgres -Atc \
   "SELECT name FROM pg_available_extensions" | sort -u > /tmp/pg-available
 
+wc -l /tmp/pg-needed /tmp/pg-available       # neither may be 0, or the check below means nothing
 comm -23 /tmp/pg-needed /tmp/pg-available    # prints what's missing; must print nothing
 ```
+
+If a file is empty, a command failed (usually a wrong `SU` or container
+name): fix the variables and run the block again.
 
 Every extension the image provides (contrib, pgvector, VectorChord, PostGIS)
 is available. Anything this prints would make the restore of that database
