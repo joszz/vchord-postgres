@@ -196,17 +196,28 @@ measure how long the cutover will take. Afterwards the new cluster is reset.
 
 ### 4.1 Dump with the new `pg_dumpall`
 
-The Postgres docs recommend the newer major's `pg_dumpall` for an upgrade, so
-this runs inside the new container and connects to the old one over the Docker
-network. That needs the superuser's password:
+The Postgres docs recommend the newer major's `pg_dumpall` for an upgrade. This
+runs it in a throwaway container from the 19 image. That container connects to
+the old server through the old server's socket folder, the same way apps that
+mount the socket do. It needs no network and no password, because the image
+trusts socket connections:
 
 ```sh
-read -rsp "Password of $SU on $OLD: " PGPW; echo
-time docker exec -e PGPASSWORD="$PGPW" "$NEW" \
-  pg_dumpall -h "$OLD" -U "$SU" -f /var/lib/postgresql/pg18.sql
+OLD_SOCKET="$OLD_APPDATA/socket"     # host folder the old container mounts at /var/run/postgresql
+time docker run --rm --network none \
+  -v "$OLD_SOCKET":/var/run/postgresql \
+  -v "$NEW_APPDATA":/out \
+  ghcr.io/joszz/vchord-postgres:pg19 \
+  pg_dumpall -U "$SU" -f /out/pg18.sql
 ```
 
-The dump lands in `$NEW_APPDATA/pg18.sql`.
+The dump lands in `$NEW_APPDATA/pg18.sql`, which the new container sees as
+`/var/lib/postgresql/pg18.sql`.
+
+If the old container doesn't mount its socket folder on the host, use the
+network instead. Run `pg_dumpall` inside the new container with
+`-h <old container name or host IP> -p 5432`, and give the password with
+`docker exec -e PGPASSWORD=...`.
 
 ### 4.2 Restore
 
@@ -325,14 +336,22 @@ app needs changing:
    - **Extra Parameters**: add `--network-alias=PostgreSQL18` (the old
      container's name) to what's already there.
 
-3. Apply, then check that the name and the socket reach Postgres 19:
+3. Apply, then check that both ways apps connect now reach Postgres 19. Both
+   checks run in a throwaway container, as an app would:
 
    ```sh
+   # Through the shared socket folder: must print 19.x
+   docker run --rm --network none -v "$OLD_APPDATA/socket":/var/run/postgresql \
+     ghcr.io/joszz/vchord-postgres:pg19 psql -X -U "$SU" -d postgres -Atc "SHOW server_version"
+
+   # By the old container's name on the Docker network: must say "accepting connections"
    docker run --rm --network "$NET" ghcr.io/joszz/vchord-postgres:pg19 \
      pg_isready -h "$OLD"
-   docker exec "$NEW" psql -X -U "$SU" -d postgres -Atc "SHOW server_version"
-   ls -la "$OLD_APPDATA/socket/"        # .s.PGSQL.5432 is back, from the new server
    ```
+
+   The second check needs no published port: containers on the same
+   user-defined network reach each other by name. The host can't, which is
+   fine, because nothing here connects from the host.
 
 If you'd rather use a version-neutral name (say `postgres`) from now on,
 change the database host and socket folder in each app's template instead.
