@@ -1,15 +1,21 @@
 version: 2
 
 updates:
-  # Bumps the FROM lines in the Dockerfile: Postgres minor releases
-  # (18.6-bookworm -> 18.7-bookworm) and VectorChord releases (pg18-v1.1.1 ->
-  # pg18-v1.2.0). The Debian suffix and the pg18- prefix are kept as-is.
+  # Bumps the FROM lines in pg18/Dockerfile and pg19/Dockerfile: Postgres minor
+  # releases (19.0-trixie -> 19.1-trixie) and VectorChord releases
+  # (1.5.0-19 -> 1.6.0-19). The Debian suffix is kept as-is.
+  #
+  # CI fails a PR whose VectorChord tag is for a different Postgres major than
+  # the base image (say 1.6.0-18 in pg19/), so such a PR can't be merged by
+  # accident: close it.
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /pg18
+      - /pg19
     schedule:
       interval: weekly
     ignore:
-      # A new Postgres major needs a pg_upgrade or dump/restore, so it's done by hand
+      # A new Postgres major gets its own pgNN/ directory and a migration, by hand
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
 

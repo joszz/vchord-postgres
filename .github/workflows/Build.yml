@@ -4,15 +4,17 @@ on:
   push:
     branches: [main]
     paths:
-      - Dockerfile
+      - "pg*/Dockerfile"
+      - tests/**
       - .github/workflows/Build.yml
   # Build and test (but don't push) Dependabot and other PRs
   pull_request:
     paths:
-      - Dockerfile
+      - "pg*/Dockerfile"
+      - tests/**
       - .github/workflows/Build.yml
   schedule:
-    # Monthly rebuild to pick up Debian security updates in the base image
+    # Monthly rebuild to pick up Debian security updates in the base images
     - cron: "0 4 1 * *"
   workflow_dispatch:
 
@@ -23,21 +25,45 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      # One major failing must not stop the other from being published
+      fail-fast: false
+      matrix:
+        dir: [pg18, pg19]
     steps:
       - uses: actions/checkout@v7
 
       - name: Derive image name and version tag from Dockerfile
         id: meta
+        env:
+          DIR: ${{ matrix.dir }}
+          DOCKERFILE: ${{ matrix.dir }}/Dockerfile
         run: |
-          pg=$(grep -oP '^FROM postgres:\K[0-9.]+' Dockerfile)
+          pg=$(grep -oP '^FROM postgres:\K[0-9.]+' "$DOCKERFILE")
           major=${pg%%.*}
-          vc_pg=$(grep -oP '^FROM tensorchord/vchord-scratch:pg\K[0-9]+' Dockerfile)
-          vc=$(grep -oP '^FROM tensorchord/vchord-scratch:pg[0-9]+-v\K[0-9.]+' Dockerfile)
+          # The stage the VectorChord files come from. Two tag formats:
+          #   tensorchord/vchord-scratch:pg18-v1.1.1  (TensorChord, pg18 only)
+          #   ghcr.io/pgsty/cnpg/vchord:1.5.0-19      (pgsty fork)
+          vc_ref=$(grep -oP '^FROM \K\S+(?= AS vchord$)' "$DOCKERFILE")
+          vc_tag=${vc_ref##*:}
+          if [[ $vc_tag =~ ^pg([0-9]+)-v([0-9.]+)$ ]]; then
+            vc_pg=${BASH_REMATCH[1]}; vc=${BASH_REMATCH[2]}
+          elif [[ $vc_tag =~ ^([0-9.]+)-([0-9]+)$ ]]; then
+            vc=${BASH_REMATCH[1]}; vc_pg=${BASH_REMATCH[2]}
+          else
+            echo "::error file=$DOCKERFILE::can't read the VectorChord version from '$vc_ref'"
+            exit 1
+          fi
           if [ "$vc_pg" != "$major" ]; then
-            echo "::error file=Dockerfile::vchord-scratch is built for pg${vc_pg}, but the base image is postgres ${major}"
+            echo "::error file=$DOCKERFILE::VectorChord is built for pg${vc_pg}, but the base image is postgres ${major}"
+            exit 1
+          fi
+          if [ "pg$major" != "$DIR" ]; then
+            echo "::error file=$DOCKERFILE::$DOCKERFILE builds postgres ${major}, not ${DIR}"
             exit 1
           fi
           echo "major=${major}" >> "$GITHUB_OUTPUT"
+          echo "vchord=${vc}" >> "$GITHUB_OUTPUT"
           echo "version=${pg}-vchord${vc}" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
@@ -46,12 +72,14 @@ jobs:
       - name: Build test image
         uses: docker/build-push-action@v7
         with:
-          context: .
+          context: ${{ matrix.dir }}
           pull: true
           load: true
           tags: vchord-postgres:test
 
       - name: Smoke test
+        env:
+          EXPECTED_VCHORD: ${{ steps.meta.outputs.vchord }}
         run: |
           docker run -d --name pg -e POSTGRES_PASSWORD=test vchord-postgres:test
           # Only the final server listens on TCP, not the temporary one used during init
@@ -59,30 +87,14 @@ jobs:
             docker exec pg pg_isready -q -h 127.0.0.1 && break
             sleep 1
           done
-          docker exec -i pg psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE EXTENSION vchord CASCADE;
-          SELECT extname, extversion FROM pg_extension WHERE extname IN ('vchord', 'vector');
-          SHOW shared_preload_libraries;
-          CREATE TABLE items (id int, embedding vector(3));
-          INSERT INTO items SELECT i, ARRAY[random(), random(), random()]::vector FROM generate_series(1, 1000) i;
-          CREATE INDEX ON items USING vchordrq (embedding vector_l2_ops);
-          SET enable_seqscan = off;
-          EXPLAIN (COSTS OFF) SELECT id FROM items ORDER BY embedding <-> '[0.5,0.5,0.5]' LIMIT 5;
-          SELECT id FROM items ORDER BY embedding <-> '[0.5,0.5,0.5]' LIMIT 5;
-          CREATE EXTENSION postgis;
-          CREATE EXTENSION postgis_topology;
-          CREATE EXTENSION postgis_raster;
-          SELECT postgis_full_version();
-          -- ST_Transform exercises PROJ, ST_Buffer exercises GEOS
-          SELECT ST_AsText(ST_Transform(ST_SetSRID(ST_MakePoint(5.12, 52.09), 4326), 3857));
-          SELECT ST_Area(ST_Buffer(ST_MakePoint(0, 0), 1));
-          CREATE TABLE places (id int, geom geometry(Point, 4326));
-          INSERT INTO places SELECT i, ST_SetSRID(ST_MakePoint(random() * 10, random() * 10), 4326) FROM generate_series(1, 1000) i;
-          CREATE INDEX ON places USING gist (geom);
-          ANALYZE places;
-          EXPLAIN (COSTS OFF) SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(5, 5), 4326), 1);
-          SELECT count(*) FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(5, 5), 4326), 1);
-          SQL
+          docker exec -i pg psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 < tests/smoke.sql
+          # The extension files in the image must be the version in the tag
+          actual=$(docker exec pg psql -h 127.0.0.1 -U postgres -Atc \
+            "SELECT extversion FROM pg_extension WHERE extname = 'vchord'")
+          if [ "$actual" != "$EXPECTED_VCHORD" ]; then
+            echo "::error::vchord extension is ${actual}, expected ${EXPECTED_VCHORD}"
+            exit 1
+          fi
 
       - name: Container logs
         if: failure()
@@ -99,7 +111,7 @@ jobs:
       - uses: docker/build-push-action@v7
         if: github.event_name != 'pull_request'
         with:
-          context: .
+          context: ${{ matrix.dir }}
           pull: true
           push: true
           platforms: linux/amd64
