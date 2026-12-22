@@ -246,16 +246,26 @@ it was on the old server.
 ```sh
 docker exec "$NEW" vacuumdb -U "$SU" --all --analyze-in-stages
 
-q="SELECT count(*) || ' tables, ~' || coalesce(sum(n_live_tup), 0) || ' rows' FROM pg_stat_user_tables"
+# Exact row count of every table, on both servers; prints only the differences
+q="SELECT format('%I.%I', schemaname, relname) || ' ' || (xpath('/row/c/text()',
+     query_to_xml(format('SELECT count(*) AS c FROM %I.%I', schemaname, relname), false, true, '')))[1]::text
+   FROM pg_stat_user_tables ORDER BY 1"
 for db in $(dbs); do
-  printf '%-20s old: %-32s new: %s\n' "$db" \
-    "$(docker exec "$OLD" psql -X -U "$SU" -d "$db" -Atc "$q")" \
-    "$(docker exec "$NEW" psql -X -U "$SU" -d "$db" -Atc "$q")"
+  docker exec "$OLD" psql -X -U "$SU" -d "$db" -Atc "$q" > /tmp/pg-old-counts
+  docker exec "$NEW" psql -X -U "$SU" -d "$db" -Atc "$q" > /tmp/pg-new-counts
+  echo "== $db: $(wc -l < /tmp/pg-old-counts) tables old, $(wc -l < /tmp/pg-new-counts) new"
+  diff /tmp/pg-old-counts /tmp/pg-new-counts
 done
 ```
 
-The number of tables must match. Row counts are estimates and differ a little,
-more so because your apps kept writing.
+This reads every table, so it takes a few minutes on large databases. Don't
+compare `n_live_tup` from `pg_stat_user_tables` instead: on the old server
+those are running counters that start over after a crash or a stats reset, so
+they can be far off.
+
+In the rehearsal your apps keep writing, so tables they write to differ a
+little (`<` is old, `>` is new). At the cutover (step 5.3), with the apps
+stopped, `diff` must print nothing.
 
 Check the extension versions in the databases that use them:
 
@@ -305,8 +315,8 @@ and nothing else.
 
 ### 5.3 Update statistics and compare
 
-Run 4.3. With the apps stopped, the table counts must match and the row
-estimates should be close.
+Run 4.3. With the apps stopped, every database must have the same tables and
+`diff` must print nothing.
 
 ### 5.4 Apply the server settings
 
